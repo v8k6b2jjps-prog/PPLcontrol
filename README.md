@@ -314,7 +314,7 @@ EntryPoint   : -140169463230160
 NtStatus     : 0
 Handle       : 6028
 ```
-````
+
 ### 10. Spoof NT Build Number
 
 Modify the reported NT build number across three system layers: Registry, KUSER_SHARED_DATA, and Kernel.
