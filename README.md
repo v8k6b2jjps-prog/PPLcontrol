@@ -275,29 +275,45 @@ Write-Host
 Invoke-SeValidateImageHeaderHook -Remove
 Write-Host
 ````
-### 9. Driver Bypass -> Using Manual Mapping
+### 9. Driver Bypass — Manual Mapping via Shadow SSDT Hijack
 
-Load Unsign driver using kernel internal call's and solve exports
+Maps an unsigned x64 driver into kernel memory by allocating kernel space, applying base relocations, resolving imports/exports, creating a `DRIVER_OBJECT`, and invoking `DriverEntry` through a Shadow SSDT callback hijack (`Invoke-KernelVA`).
 
 > [!WARNING]
-> On Windows builds 22000 and higher, particularly when VBS (Virtualization-Based Security) or HVCI (Memory Integrity) is enabled,
-> any attempt to hook or modify protected kernel memory structures will likely trigger a system crash (BSOD).
-> This risk is significantly heightened during the driver load process, as the kernel actively monitors and validates integrity before executing the hooked function.
->
+> On Windows builds 22000 and higher with VBS or HVCI (Memory Integrity) active, `Invoke-Driver` throws before mapping unless HVCI/hypervisor enforcement is disabled and rebooted. Modifying Shadow SSDT entries, `guard_check_icall` target pointers, or mapped kernel pages on a live system carries a high risk of a BSOD if symbols, offsets, or cleanup fail.
+
+#### Prerequisites & HVCI Check
+* **Windows 11 / Build >= 22000:** `Invoke-Driver` checks `HypervisorPresent` and `DeviceGuard` (`SecurityServicesRunning` containing `2`) and aborts if both are active. Disable **Memory integrity** in Windows Security and reboot, or update the registry value below and reboot:
 
 ```powershell
-How to disable hvci under windows 11 > Apply & Reboot
-https://learn.microsoft.com/en-us/windows/security/hardware-security/enable-virtualization-based-protection-of-code-integrity?tabs=security
-& reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v "Enabled" /t REG_DWORD /d 0 /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v "Enabled" /t REG_DWORD /d 0 /f
+```
 
-Invoke-Driver -DriverPath 'D:\Working Project\Scripts\AdvCare.sys' -DeviceName 'AdvCare' -DriverName 'Device'
-----------------------------------
+#### Mapping Pipeline (`Invoke-Driver`)
+* **PE & Allocation (Phases 1–2):** Builds a mapped x64 image locally from DOS/NT/section headers, then allocates memory via `MmAllocateIndependentPages` on builds >= 22000 or `ExAllocatePoolWithTag` on older builds.
+* **Relocations & Imports (Phases 3–4):** Applies `IMAGE_REL_BASED_DIR64` (`10`) relocations and resolves imports via `Resolve-SymbolFromFile` with an `MmGetSystemRoutineAddress` SSDT fallback.
+* **Write, Protection & `DRIVER_OBJECT` (Phases 5–6):** Writes the image in `$ChunkSize` (`0x400` byte) chunks, sets `PAGE_EXECUTE_READWRITE` (`0x40`) via `MmSetPageProtection` on builds >= 22000, initializes a `0x1A0`-byte `DRIVER_OBJECT`, and inserts/marks it temporary.
+* **Entry & Post-Entry (Phase 7+):** Calls `DriverEntry` via `Invoke-KernelVA` (which picks a `win32u.dll` syscall hook based on argument count `0`–`12` and hijacks `KeServiceDescriptorTableShadow`), clears `DO_DEVICE_INITIALIZING` (`0x80`) on created devices when `NtStatus` is `0`, logs output to `Desktop\MapDriver.log`, and optionally opens a handle via `NtCreateFile`.
+
+#### Usage Example
+
+```powershell
+Invoke-Driver `
+    -DriverPath 'D:\Working Project\Scripts\AdvCare.sys' `
+    -DeviceName 'AdvCare' `
+    -DriverName 'Device'
+```
+
+Sample output:
+
+```text
 DriverObject : -140169415395488
 ImageBase    : -140169463234560
 ImageSize    : 32768
 EntryPoint   : -140169463230160
 NtStatus     : 0
 Handle       : 6028
+```
 ````
 ### 10. Spoof NT Build Number
 
