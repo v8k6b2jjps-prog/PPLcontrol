@@ -347,10 +347,17 @@ Index ProcessName    PETHREAD_Address   ThreadID IsMainThread PreviousMode Previ
     1 powershell_ise 0xFFFFC3823EEAA080   5656         True 1 (UserMode) 0xFFFFC3823EEAA2B2 0xFFFFC3823EEAA568 134261727195048761 17/06/2026 15:25:19.504
     2 powershell_ise 0xFFFFC3823FFE6080   4780        False 1 (UserMode) 0xFFFFC3823FFE62B2 0xFFFFC3823FFE6568 134261727195120853 17/06/2026 15:25:19.512
 ````
-### 12. Ssdt Callback Hijack For Win32K, Ntoskrnl.exe For \ Main, Shaddow \
+### 12. Ssdt Callback Hijack For Win32K, Ntoskrnl.exe For Main, Shaddow Table's
 So, Nt Syscall Main table based hijack, work For both windows 10-11,
 Second one's, not, only for windows 10, MS harden the security.
 ````powershell
+
+# Base version.
+
+$base = Get-KernelBaseAddress
+$hvci = Resolve-SymbolFromPdb -FunctionName PiIsHVCIEnabled
+[Bool](Invoke-KernelVA -TargetVA ([IntPtr]::Add($base, $hvci)) -ReturnMode Int32)
+
 Clear-Host
 Write-Host
 Write-Host "=== Kernel Hook Test Results ===" -ForegroundColor Cyan
