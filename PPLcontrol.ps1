@@ -5774,15 +5774,16 @@ Function Get-ObRegisterCallback {
 # https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation
 
 enum CodeIntegrityOptions {
-    None                        = 0x0000
-    Enabled                     = 0x0002
-    TestSign                    = 0x0008
-    AllowDebugWithEnabled       = 0x0010
-    HvciIumEnabled              = 0x4000
-    HvciKmciEnabled             = 0x8000
-    HvciKmciStrictModeEnabled   = 0x10000
-    CiOptions_0x200000          = 0x200000
-    CiOptions_0x800000          = 0x800000
+    None                    = 0x0000
+    Enabled                 = 0x0002      # CI enforced
+    TestSign                = 0x0008      # test-signing allowed
+    DebugAllowedWithCI      = 0x0010      # skip debugger check
+    HvciIumEnabled          = 0x4000      # HVCI IUM (Isolated User Mode)
+    HvciKmciEnabled         = 0x8000      # HVCI Kernel-Mode CI
+    HvciKmciStrictMode      = 0x10000     # HVCI strict mode
+    unknown_0x200000        = 0x200000    # (unknown purpose)
+    unknown_0x800000        = 0x800000    # (unknown purpose)
+    unknown_0x1000000       = 0x1000000   # (unknown purpose)
 }
 function Get-gCiOptionsAddress {
     param (
