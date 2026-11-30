@@ -5773,17 +5773,26 @@ Function Get-ObRegisterCallback {
 # https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/ex/sysinfo/codeintegrity.htm
 # https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation
 
+[Flags()]
 enum CodeIntegrityOptions {
     None                    = 0x0000
+    CiDebugFlag0            = 0x0001      # Registry: DebugFlags bit 0
     Enabled                 = 0x0002      # CI enforced
-    TestSign                = 0x0008      # test-signing allowed
-    DebugAllowedWithCI      = 0x0010      # skip debugger check
-    HvciIumEnabled          = 0x4000      # HVCI IUM (Isolated User Mode)
-    HvciKmciEnabled         = 0x8000      # HVCI Kernel-Mode CI
-    HvciKmciStrictMode      = 0x10000     # HVCI strict mode
-    HvciDisableAllowed      = 0x200000    # VTL1 HVCI option 0x40 policy allows disabling HVCI
+    TestSign                = 0x0008      # TESTSIGNING BCD option
+    AllowDebugWithEnabled   = 0x0010      # Registry: DebugFlags bit 4
+    FlightSign              = 0x0020      # SI policy option flight signed code
+    UmciAuditMode           = 0x0040      # Registry: UMCIAuditMode = 1
+    UmciNoDebugBreak        = 0x0080      # Registry: UMCINoDebugBreak = 1
+    UmciEnabled             = 0x0100      # SI policy option User Mode CI enabled
+    SiPolicyOption2         = 0x0200      # SI policy flags bit 2
+    CiDebugFlag10           = 0x0400      # Registry: DebugFlags bit 10
+    SiPolicyOption6         = 0x1000      # SI policy flags bit 6
+    HvciIumEnabled          = 0x4000      # VTL1 HVCI option 0x04 Isolated User Mode
+    HvciKmciEnabled         = 0x8000      # VTL1 HVCI option 0x02 Kernel-Mode CI
+    HvciKmciStrictMode      = 0x10000     # VTL1 HVCI option 0x20 Strict mode
+    HvciDisableAllowed      = 0x200000    # VTL1 HVCI option 0x40 allows disabling HVCI
     TestCertTrustedByPolicy = 0x800000    # WDAC policy trusts MS IT Test Code Signing CA 3
-    TestSignTrustedByPolicy = 0x1000000   # TestSign boot option OR WDAC policy trusts NT5 Crypto EKU
+    TestSignTrustedByPolicy = 0x1000000   # WDAC policy trusts NT5 Crypto EKU / TestSign active
 }
 function Get-gCiOptionsAddress {
     param (
