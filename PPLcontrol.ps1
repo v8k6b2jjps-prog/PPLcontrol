@@ -868,6 +868,19 @@ public class PE
         public ushort Hint;
         public char Name;
     }
+	
+	[StructLayout(LayoutKind.Sequential, Pack=1)]
+    public struct _IMAGE_DEBUG_DIRECTORY
+    {
+        public uint Characteristics;
+        public uint TimeDateStamp;
+        public ushort MajorVersion;
+        public ushort MinorVersion;
+        public uint Type;
+        public uint SizeOfData;
+        public uint AddressOfRawData;
+        public uint PointerToRawData;
+    }
 }
 "@
 
@@ -6917,12 +6930,12 @@ function Resolve-SymbolFromFile {
 # RVA From PDB
 function Resolve-SymbolFromPdb {
     param (
-        [string]$BinaryPath = "C:\Windows\System32\ntoskrnl.exe",
-        [string]$FunctionName = "MiAllocateVirtualMemory",
-        [string]$DownloadFolder = "C:\Symbols"
+        [string]  $BinaryPath     = "C:\Windows\System32\ntoskrnl.exe",
+        [string[]]$FunctionName   = @("MiAllocateVirtualMemory"),
+        [string]  $DownloadFolder = "C:\Symbols"
     )
 
-    # 1. Pure Type Generation Reflection
+    # Init: Pure Type Generation Reflection
     try {
         $Module = [AppDomain]::CurrentDomain.GetAssemblies() | ? { $_.ManifestModule.ScopeName -eq "PdbRaw" } | select -Last 1
         $PdbRaw = $Module.GetTypes()[0]
@@ -6940,129 +6953,135 @@ function Resolve-SymbolFromPdb {
         $PdbRaw = $Module.CreateType()
     }
 
-    $index = -1
-    $found = $false
-    $bytes = [System.IO.File]::ReadAllBytes($BinaryPath)
-    $ms    = [System.IO.MemoryStream]::new($bytes)
-    $br    = [System.IO.BinaryReader]::new($ms)
+    # Phase 1: Parse PE debug directory for RSDS record
+    $bytes  = [System.IO.File]::ReadAllBytes($BinaryPath)
+    $pinned = [GCHandle]::Alloc($bytes, [GCHandleType]::Pinned)
 
-    while(($index = [Array]::IndexOf($bytes, [byte]0x52, $index + 1)) -ge 0)
-    {
-        # Verify "RSDS"
-        if(
-            $index + 24 -gt $bytes.Length -or
-            $bytes[$index + 1] -ne 0x53 -or
-            $bytes[$index + 2] -ne 0x44 -or
-            $bytes[$index + 3] -ne 0x53
-        ){
-            continue
+    try {
+        $pBase = $pinned.AddrOfPinnedObject()
+
+        $DOS = [Marshal]::PtrToStructure($pBase, [Type][PE+_IMAGE_DOS_HEADER])
+        $NT  = [Marshal]::PtrToStructure([IntPtr]($pBase.ToInt64() + $DOS.e_lfanew), [Type][PE+_IMAGE_NT_HEADERS64])
+
+        # Build sections array in one shot
+        $sectionBase = $pBase.ToInt64() + $DOS.e_lfanew + [Marshal]::SizeOf([Type][PE+_IMAGE_NT_HEADERS64])
+        $sectionSize = [Marshal]::SizeOf([Type][PE+_IMAGE_SECTION_HEADER])
+        $Sections = @(0..($NT.FileHeader.NumberOfSections - 1) | % {
+            [Marshal]::PtrToStructure([IntPtr]($sectionBase + ($_ * $sectionSize)), [Type][PE+_IMAGE_SECTION_HEADER])
+        })
+
+        # RVA-to-offset scriptblock
+        $RvaToOffset = {
+            param([uint32]$Rva)
+            foreach ($s in $Sections) {
+                if ($Rva -ge $s.VirtualAddress -and $Rva -lt ($s.VirtualAddress + $s.SizeOfRawData)) {
+                    return $Rva - $s.VirtualAddress + $s.PointerToRawData
+                }
+            }
+            throw "RVA 0x$($Rva.ToString('X')) not found in any section."
         }
 
-        # Read candidate RSDS record
-        $ms.Position = $index + 4      # Skip "RSDS"
-        $guid = (New-Object Guid (,$br.ReadBytes(16))).ToString("N").ToUpper()
-        $age  = $br.ReadUInt32()
-        $sb = [System.Text.StringBuilder]::new()
+        # Debug directory from DataDirectory[6]
+        $debugDirRVA  = $NT.OptionalHeader.DataDirectory[6].VirtualAddress
+        $debugDirSize = $NT.OptionalHeader.DataDirectory[6].Size
+        if ($debugDirRVA -eq 0) { throw "No debug directory in PE." }
 
-        while($ms.Position -lt $ms.Length)
-        {
-            $b = $br.ReadByte()
-            if($b -eq 0){ break }
-            [void]$sb.Append([char]$b)
-        }
+        $debugDirFileOffset = & $RvaToOffset $debugDirRVA
 
-        $name = Split-Path $sb.ToString() -Leaf
+        # Walk debug directory entries (28 bytes each) for IMAGE_DEBUG_TYPE_CODEVIEW (2)
+        $pdbName = $null
+        $pdbGuid = $null
+        $pdbAge  = 0
+        $numEntries = [int]($debugDirSize / 28)
 
-        if(
-            $age -gt 0 -and
-            $name.Length -gt 4 -and
-            $name.Length -lt 260 -and
-            $name -cmatch '^[ -~]+\.pdb$'
-        ){
-            $pdbName = $name
-            $found = $true
+        for ($i = 0; $i -lt $numEntries; $i++) {
+            $pEntry = [IntPtr]($pBase.ToInt64() + $debugDirFileOffset + ($i * 28))
+            $dbgType = [Marshal]::ReadInt32($pEntry, 12)      # Type at offset 12
+
+            if ($dbgType -ne 2) { continue }                   # Not CodeView
+
+            $ptrRawData = [Marshal]::ReadInt32($pEntry, 24)    # PointerToRawData at offset 24
+
+            # Read RSDS signature via pinned pointer (zero-copy)
+            $pRsds = [IntPtr]($pBase.ToInt64() + $ptrRawData)
+            $sig = [Marshal]::PtrToStringAnsi($pRsds, 4)
+
+            if ($sig -ne 'RSDS') { continue }
+
+            # RSDS layout: 4-byte sig | 16-byte GUID | 4-byte Age | null-terminated PDB name
+            $guidBytes = [byte[]]::new(16)
+            [Marshal]::Copy([IntPtr]($pRsds.ToInt64() + 4), $guidBytes, 0, 16)
+            $pdbGuid = (New-Object Guid (, $guidBytes)).ToString("N").ToUpper()
+            $pdbAge  = [uint32][Marshal]::ReadInt32($pRsds, 20)
+
+            $pdbName = Split-Path ([Marshal]::PtrToStringAnsi([IntPtr]($pRsds.ToInt64() + 24))) -Leaf
             break
         }
+
+        if (-not $pdbName) { throw "RSDS CodeView record not found in debug directory." }
+
+    } finally {
+        $pinned.Free()
     }
 
-    $br.Close()
-    $ms.Close()
-
-    if(-not $found){
-        throw "Valid RSDS record not found."
-    }
-
-    # 3. Handle local cache check or download
-    $destination = Join-Path $DownloadFolder "$pdbName\$guid$age\$pdbName"
+    # Phase 2: Download PDB if missing
+    $destination = Join-Path $DownloadFolder "$pdbName\$pdbGuid$pdbAge\$pdbName"
     if (-not (Test-Path $destination)) {
-        Write-warning "PDB missing locally. Downloading..."
+        Write-Warning "PDB missing locally. Downloading..."
         New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
-        $url = "https://msdl.microsoft.com/download/symbols/$pdbName/$guid$age/$pdbName"
+        $url = "https://msdl.microsoft.com/download/symbols/$pdbName/$pdbGuid$pdbAge/$pdbName"
         Invoke-WebRequest -Uri $url -OutFile $destination -UserAgent "Microsoft-Symbol-Server/10.0.0.0"
     }
 
-    # 4. Invoke PInvoke APIs via PdbRaw Methods
-    # FIX: Use the current process handle instead of a random integer to guarantee initialization context
-    $hProcess = [System.Diagnostics.Process]::GetCurrentProcess().Handle
-    
-    $fs = [System.IO.File]::OpenRead($BinaryPath)
-    $br = New-Object System.IO.BinaryReader($fs)
+    # Phase 3: Resolve symbols via dbghelp
+    $hPseudo = [IntPtr]::new(0xDEAD0000 + (Get-Random -Max 0xFFFF))
 
-    # 1. Read DOS header offset (e_lfanew is at 0x3C)
-    $fs.Position = 0x3C
-    $e_lfanew = $br.ReadInt32()
+    $SIZEOF_SYMBOL_INFO = 88
+    $MAX_SYM_NAME       = 2000
+    $BufferSize          = $SIZEOF_SYMBOL_INFO + $MAX_SYM_NAME
 
-    # 2. Check the Magic to confirm architecture (at offset e_lfanew + 24)
-    $fs.Position = $e_lfanew + 24
-    $magic = $br.ReadUInt16()
-
-    # 3. Read the clean ImageBase
-    if ($magic -eq 0x20B) { 
-        # 64-bit (PE32+): ImageBase is a UInt64 at offset e_lfanew + 48
-        $fs.Position = $e_lfanew + 48
-        $dummyBase = $br.ReadUInt64()
-    } else { 
-        # 32-bit (PE32): ImageBase is a UInt32 at offset e_lfanew + 52
-        $fs.Position = $e_lfanew + 52
-        $dummyBase = [uint64]$br.ReadUInt32()
-    }
-
-    $br.Close()
-    $fs.Close()
-
-    # FIX: Ensure SymInitialize is passed true or the local target directory to register the module context properly
     $PdbDir = Split-Path $destination
-    [void]$PdbRaw::SymInitialize($hProcess, $PdbDir, $false)
-    
-    # Load the module layout cleanly
-    $modBase = $PdbRaw::SymLoadModuleEx($hProcess, [IntPtr]::Zero, $destination, $null, $dummyBase, [uint32]0, [IntPtr]::Zero, [uint32]0)
+    [void]$PdbRaw::SymInitialize($hPseudo, $PdbDir, $false)
 
-    if ($modBase -eq 0) {
-        [void]$PdbRaw::SymCleanup($hProcess)
-        throw "Failed to load module inside dbghelp. Ensure the PDB target matches your architecture."
+    try {
+        $modBase = $PdbRaw::SymLoadModuleEx(
+            $hPseudo, [IntPtr]::Zero, $destination, $null,
+            $NT.OptionalHeader.ImageBase, [uint32]0, [IntPtr]::Zero, [uint32]0
+        )
+        if ($modBase -eq 0) { throw "Failed to load module in dbghelp." }
+
+        $pSymbolInfo = [Marshal]::AllocHGlobal($BufferSize)
+        0..(($BufferSize / 8) - 1) | % { [Marshal]::WriteInt64($pSymbolInfo, ($_ * 8), 0L) }
+        [Marshal]::WriteInt32($pSymbolInfo, 0, $SIZEOF_SYMBOL_INFO)
+        [Marshal]::WriteInt32($pSymbolInfo, 76, $MAX_SYM_NAME)
+
+        $results = @{}
+
+        foreach ($name in $FunctionName) {
+            $matched = $PdbRaw::SymFromName($hPseudo, $name, $pSymbolInfo)
+            if ($matched) {
+                $addr = [Marshal]::ReadInt64($pSymbolInfo, 56)
+                $results[$name] = [int64]($addr - $NT.OptionalHeader.ImageBase)
+            } else {
+                Write-Warning "Symbol not found: $name"
+                $results[$name] = $null
+            }
+        }
+
+        [Marshal]::FreeHGlobal($pSymbolInfo)
+
+    } finally {
+        [void]$PdbRaw::SymCleanup($hPseudo)
     }
 
-    # FIX: Standardized unmanaged allocation via native Marshal instead of custom commandlets
-    $BufferSize = 88 + 2000
-    $pSymbolInfo = New-IntPtr -Size $BufferSize -InitialValue 88
-    [Marshal]::WriteInt32($pSymbolInfo, 76, 2000)
-
-    # Run the symbol search
-    $matched = $PdbRaw::SymFromName($hProcess, $FunctionName, $pSymbolInfo)
-
-    if ($matched) {
-        $AbsoluteAddress = [Marshal]::ReadInt64($pSymbolInfo, 56) # Offset 56 = Address
-        $offset = [int64]($AbsoluteAddress - $dummyBase)
-        $result = $offset
-    } else {
-        $result = $null
+    # Return
+    if ($FunctionName.Count -eq 1) {
+        $val = $results[$FunctionName[0]]
+        if ($null -eq $val) { throw "Function '$($FunctionName[0])' not found." }
+        return $val
     }
 
-    # Cleanup memory and symbol paths
-    [Marshal]::FreeHGlobal($pSymbolInfo)
-    [void]$PdbRaw::SymCleanup($hProcess)
-
-    if ($null -ne $result) { return $result } else { throw "Function '$FunctionName' not found." }
+    return $results
 }
 # RVA From File->Offset
 function Resolve-AddressFromOffset {
